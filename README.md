@@ -1,106 +1,149 @@
-# FastAPI Template with Authentication and Single-Tenant Design
+# ⚡ FastAPI Template
 
-This project provides a robust FastAPI template featuring:
+A production-ready FastAPI backend to start new projects from. It is the core of
+[student-ai](https://github.com/mustafasm99/student-ai), extracted back into a template: async
+SQLModel, real authentication, per-user data isolation, migrations, tests, Docker and CI.
 
-## Key Features
+## ✨ What you get
 
-- **Router Class**: A structured approach to route endpoints
-- **Base Controller**: Handles database connections and CRUD operations
-- **Authentication System**: Complete auth flow with JWT tokens
-- **Type Safety**: Fully typed codebase
-- **Single-Tenant Design**: Implemented using the single tenant design pattern
+- **Async all the way**: SQLAlchemy 2 / SQLModel with `aiosqlite` (default) or PostgreSQL (`asyncpg`), one session per request.
+- **Authentication that is safe by default**
+  - argon2id password hashes, constant-time sign-in (no "user exists" timing leak)
+  - opaque session tokens, stored **hashed**, in an HttpOnly cookie for browsers or `Authorization: Bearer` for mobile/scripts
+  - list devices, sign a device out, password change signs other devices out
+  - sign-in rate limiting, CSRF origin check on writes, `ADMIN_EMAILS` for the first admins
+- **`BaseController` / `OwnedController`**: generic CRUD and pagination; `OwnedController` scopes every query to the signed-in user, so one user can never read or change another's rows (they get 404).
+- **`BaseRouter`**: one class per resource, routes listed in one place.
+- **Safe errors**: every error is `{"detail": ...}`; validation errors never echo the input (passwords), unhandled errors never leak SQL.
+- **Alembic migrations**, applied automatically on startup (`AUTO_MIGRATE`).
+- **Health checks**: `/health` (liveness) and `/health/ready` (database reachable + migration version).
+- **Logging**: console + rotating `logs/app.log` and `logs/error.log`; request lines without bodies, cookies or secrets.
+- **Settings** validated with pydantic-settings; production refuses to start with a weak `SECRET_KEY`, insecure cookies or `*` CORS.
+- **Tests** (pytest + httpx, a fresh database per test), **ruff**, **Dockerfile** (non-root, healthcheck), **docker-compose** with PostgreSQL, **GitHub Actions** CI.
 
-## Project Structure
+## 📁 Structure
 
 ```
-project/
+backend/
 ├── app/
-│   ├── auth/                  # Authentication module
-│   │   ├── auth.py            # Auth class implementation
-│   ├── controller/            # Controller layer
-│   │   ├── base_controller.py # Base CRUD operations
-│   ├── router/                # Routing layer
-│   │   ├── base_router.py     # Base routing implementation
-│   ├── models/                # Data models
-│   ├── db/                    # Database configuration
-│   ├── core/                  # Core configurations
-│   └── main.py                # Main application entry point
+│   ├── main.py                 # app, middleware, lifespan (auto-migrate)
+│   ├── core/
+│   │   ├── settings.py         # all configuration (.env)
+│   │   ├── security.py         # passwords, sessions, CurrentUser / AdminUser, CSRF, rate limit
+│   │   └── errors.py           # AppError, NotFoundError, ... and the error handlers
+│   ├── db/                     # engine, per-request session (DBSession), migrations runner
+│   ├── models/                 # SQLModel tables (import new ones in models/__init__.py)
+│   ├── schemas/                # request / response models
+│   ├── controller/             # business logic (BaseController, OwnedController, ...)
+│   ├── endpoints/              # routers (BaseRouter, auth, items, health)
+│   └── logger/
+├── alembic/                    # migrations
+├── tests/
+├── Dockerfile
+├── requirements.txt / requirements-dev.txt
+└── .env.example
 ```
 
-## Authentication System
+## 🚀 Quick start
 
-The `Auth` class provides:
+Python 3.12+.
 
-- JWT token generation and validation
-- Password hashing with bcrypt
-- User login functionality
-- User creation and management
-- Password change/reset functionality
-- Role-based access control
+```bash
+cd backend
+python -m venv .venv
+.venv\Scripts\activate          # Windows;  source .venv/bin/activate elsewhere
+pip install -r requirements-dev.txt
+cp .env.example .env            # adjust if needed; the defaults work for local SQLite
+uvicorn app.main:app --reload
+```
+
+Open http://localhost:8000/docs. The database (`backend/data/app.db`) and its tables are created on first start.
+
+With Docker and PostgreSQL instead:
+
+```bash
+docker compose up --build
+```
+
+## 🔐 Using the auth
+
+| Method | Path | |
+|---|---|---|
+| POST | `/api/v1/auth/sign-up` | create an account, sets the session cookie |
+| POST | `/api/v1/auth/sign-in` | sets the session cookie (browsers) |
+| POST | `/api/v1/auth/token` | returns `{token}` for `Authorization: Bearer` (mobile, scripts) |
+| POST | `/api/v1/auth/sign-out` | ends this session |
+| GET | `/api/v1/auth/me` | the signed-in user |
+| POST | `/api/v1/auth/me/password` | change password, signs out other devices |
+| GET / DELETE | `/api/v1/auth/sessions[/{id}]` | list devices / sign one out |
+
+Protect a route by asking for the user:
 
 ```python
-# Example usage
-auth = Auth()
-token = auth.login(login_data, session)
-current_user = auth.get_current_user(session, token)
+from app.core.security import AdminUser, CurrentUser
+
+async def my_route(user: CurrentUser): ...     # 401 if signed out
+async def admin_route(user: AdminUser): ...    # 403 if not an admin
 ```
 
-## Base Controller
+A browser frontend on another origin must be listed in `CORS_ORIGINS` and send requests with `credentials: "include"`.
 
-The `BaseController` implements common CRUD operations:
+## 🧩 Adding a resource
 
-```python
-class BaseController(Generic[T]):
-    async def get(self, id) -> T | None
-    async def create(self, data: T) -> T | bool
-    async def update(self, id: int, data: T) -> T | bool
-    async def delete(self, id) -> bool
-    async def read(self) -> list[T]
-    async def get_by_field(self, field: str, value: str) -> T
+`items` is the worked example; copy its five files:
+
+1. **Model**: `app/models/item_model.py`. Inherit `OwnedModel` for per-user data (adds `owner_id`) or `DbBaseModel` for global data. Import it in `app/models/__init__.py`.
+2. **Schemas**: `app/schemas/item.py` (`ItemCreate`, `ItemPatch`, `ItemOut`). Never expose the table model directly as input.
+3. **Controller**: `app/controller/item_controller.py`
+
+   ```python
+   class ItemController(OwnedController[Item]):
+       entity = "item"
+       def __init__(self, session, user):
+           super().__init__(Item, session, user)
+   ```
+
+   Inherited: `get`, `require` (404 if missing / not yours), `create`, `update`, `delete`, `read(page, per_page, *conditions)`. Put your business logic here as extra methods.
+4. **Router**: `app/endpoints/items_router.py`, then include it in `app/endpoints/main.py`.
+5. **Migration**:
+
+   ```bash
+   alembic revision --autogenerate -m "add items"
+   alembic upgrade head        # or just restart the API
+   ```
+
+6. **Test**: `tests/test_items.py`. Use the `client` / `other` fixtures (two signed-in users) to check isolation.
+
+## 🧪 Checks
+
+```bash
+cd backend
+pytest -q
+ruff check . && ruff format --check .
 ```
 
-## Base Router
+CI runs the same on every push and pull request, then builds the Docker image.
 
-The `BaseRouter` provides standardized API endpoints:
+## ⚙️ Configuration
 
-```python
-class BaseRouter(Generic[_ModelType, _CreateType]):
-    # Automatically creates these endpoints:
-    # GET /         - List all items
-    # GET /{id}     - Get single item
-    # POST /        - Create new item
-    # PUT /{id}     - Update item
-    # DELETE /{id}  - Delete item
+Everything is in `backend/.env` (see `.env.example`). For production at minimum:
+
+```
+PROJECT_STATUS=production
+SECRET_KEY=<python -c "import secrets; print(secrets.token_urlsafe(48))">
+SESSION_COOKIE_SECURE=true
+CORS_ORIGINS=https://your-frontend.example
+DATABASE_URL=postgresql://user:password@host:5432/db
 ```
 
-## Getting Started
+Never commit `.env`.
 
-1. Clone the repository
-2. Install dependencies: `pip install -r requirements.txt`
-3. Configure your database settings in `app/core/settings.py`
-4. Run the application: `uvicorn app.main:app --reload`
+## 📄 License
 
-## Dependencies
+MIT
 
-- FastAPI
-- SQLModel
-- Passlib
-- Python-jose
-- Uvicorn
+## 👨‍💻 Author
 
-## Design Patterns
-
-This template implements the **Single-Tenant Design Pattern**, ensuring:
-
-- Isolated database connections
-- Clear separation of concerns
-- Scalable architecture
-- Maintainable code structure
-
-## Contribution
-
-Contributions are welcome! Please open an issue or pull request for any improvements.
-
-## License
-
-[MIT License](LICENSE)
+**Mustafa Saad**
+GitHub: [@mustafasm99](https://github.com/mustafasm99)
+LinkedIn: [Mustafa Saad](https://www.linkedin.com/in/mustafa-saad-5b154b109/)

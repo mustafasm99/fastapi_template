@@ -1,9 +1,11 @@
 from fastapi import APIRouter
-from .auth.login_route import router as login_router
-from .auth.user_roll import router as user_rolls_router
+
+from .auth_router import auth_router
+from .items_router import items_router
+from .system_router import health_router
 
 router = APIRouter()
 
-
-router.include_router(login_router , prefix="/auth" , tags=["auth"])
-router.include_router(user_rolls_router , prefix="/roll" , tags=["roll"])
+router.include_router(health_router.router)
+router.include_router(auth_router.router)
+router.include_router(items_router.router)

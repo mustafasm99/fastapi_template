@@ -1,102 +1,88 @@
-from app.db.depend import get_session  # type: ignore
-from typing import Generic, TypeVar, Type
+from datetime import datetime, timezone
+from typing import Any, Generic, TypeVar
+
+from sqlalchemy import func
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import SQLModel, select
-from dataclasses import dataclass
-from fastapi import HTTPException, status
-from datetime import datetime
-from app.endpoints.base.pagination import (  # typing: ignore
-    PaginationResponse,
-)  # typing: ignore
-from sqlmodel import func, Session
-from app.logger.logger import logger  # type: ignore
 
-T = TypeVar("T", bound=SQLModel)
+from app.core.errors import AppError, NotFoundError
+from app.endpoints.base.pagination import PaginationResponse
+from app.logger.logger import logger
+from app.models.auth.user_model import User
+from app.models.base_model import OwnedModel
+
+ModelT = TypeVar("ModelT", bound=SQLModel)
 
 
-@dataclass
-class BaseController(Generic[T]):
-    model: Type[T]
+class BaseController(Generic[ModelT]):
+    """Generic CRUD on one model, with the request's session. Not owner-scoped: use it for
+    admin/global tables and OwnedController for user data."""
 
-    def __init__(self, model: Type[T], session: Session = next(get_session())):
-        self.session = next(get_session())
+    entity: str = "item"  # used in "<entity>_not_found" errors
+
+    def __init__(self, model: type[ModelT], session: AsyncSession):
         self.model = model
-        logger.info(f"Initialized BaseController with model: {self.model.__name__}")
+        self.session = session
 
-    async def get(self, id):
-        try:
-            logger.info(f"Fetching {self.model.__name__} with ID: {id}")
-            query = select(self.model).where(self.model.id == id)
-            return self.session.exec(query).first()
-        except Exception:
-            return False
+    def scoped(self, query):
+        """Restricts every lookup; OwnedController narrows it to the user's rows."""
+        return query
 
-    async def create(self, data: T) -> bool | T:
+    async def get(self, id: int) -> ModelT | None:
+        return (await self.session.execute(self.scoped(select(self.model).where(self.model.id == id)))).scalar_one_or_none()
+
+    async def require(self, id: int) -> ModelT:
+        row = await self.get(id)
+        if row is None:
+            raise NotFoundError(self.entity)
+        return row
+
+    async def create(self, data: ModelT) -> ModelT:
         try:
-            logger.info(f"Fetching {self.model.__name__} with ID: {id}")
             self.session.add(data)
-            self.session.commit()
-            self.session.refresh(
-                data
-            )  # Refresh the object to ensure it has the latest data
-            return data
+            await self.session.commit()
         except Exception as e:
-            self.session.rollback()
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Error creating {self.model.__name__}: {str(e)}",
-            )
+            await self.session.rollback()
+            # Type only: database error messages can include the inserted values.
+            logger.error("Error creating %s: %s", self.model.__name__, type(e).__name__)
+            raise AppError("create_failed", f"Could not create {self.entity}") from e
+        await self.session.refresh(data)
+        return data
 
-    async def update(self, id: int, data: T) -> bool | T:
-        # Fetch the existing object
-        logger.info(f"Updating {self.model.__name__} with ID: {id}")
-        query = select(self.model).where(self.model.id == id)
-        old_object = self.session.exec(query).first()
+    async def update(self, row: ModelT, data: dict[str, Any]) -> ModelT:
+        for key, value in data.items():
+            setattr(row, key, value)
+        if hasattr(row, "update_time"):
+            row.update_time = datetime.now(timezone.utc)
+        await self.session.commit()
+        await self.session.refresh(row)
+        return row
 
-        # If the object doesn't exist, return False
-        if not old_object:
-            return False
+    async def delete(self, row: ModelT) -> None:
+        await self.session.delete(row)
+        await self.session.commit()
 
-        # Update the fields of the old object with the new data
-        for key, value in data.dict(exclude_unset=True).items():
-            setattr(old_object, key, value)
+    async def read(self, page: int, per_page: int, *conditions) -> PaginationResponse[ModelT]:
+        query = self.scoped(select(self.model)).where(*conditions)
+        total = (await self.session.execute(select(func.count()).select_from(query.subquery()))).scalar_one()
+        rows = (await self.session.execute(query.order_by(self.model.id.desc()).offset((page - 1) * per_page).limit(per_page))).scalars().all()
+        return PaginationResponse[ModelT](data=list(rows), total=total, page=page, per_page=per_page, total_pages=-(-total // per_page))
 
-        # Update the timestamps
-        old_object.update_time = datetime.now()
 
-        # Commit the changes to the session
-        self.session.add(old_object)
-        self.session.commit()
+OwnedT = TypeVar("OwnedT", bound=OwnedModel)
 
-        # Return the updated object
-        self.session.refresh(old_object)
-        return old_object
 
-    async def delete(self, id):
-        try:
-            logger.info(f"Deleting {self.model.__name__} with ID: {id}")
-            query = select(self.model).where(self.model.id == id)
-            object = self.session.exec(query).first()
-            self.session.delete(object)
-            self.session.commit()
-            return True
-        except Exception:
-            self.session.rollback()
-            return False
+class OwnedController(BaseController[OwnedT]):
+    """Tenant isolation: every lookup, list and count is restricted to the signed-in user's rows.
+    Another user's row is reported as not found (never forbidden), so ids cannot be probed."""
 
-    async def read(self, page: int, per_page: int) -> PaginationResponse[T]:
-        logger.info(
-            f"Reading {self.model.__name__} with pagination: page={page}, per_page={per_page}"
-        )
-        offset = (page - 1) * per_page
-        query = select(self.model)
-        total = self.session.exec(select(func.count()).select_from(query)).one()
-        data = self.session.exec(query.offset(offset).limit(per_page)).all()
-        return PaginationResponse[T](
-            data=data,
-            total=total,
-            page=page,
-            per_page=per_page,
-            total_pages=(
-                total // per_page + (1 if total % per_page > 0 else 0)
-            ),  # Calculate total pages
-        )
+    def __init__(self, model: type[OwnedT], session: AsyncSession, user: User):
+        super().__init__(model, session)
+        self.user = user
+
+    def scoped(self, query):
+        return query.where(self.model.owner_id == self.user.id)
+
+    async def create(self, data: OwnedT) -> OwnedT:
+        data.owner_id = self.user.id  # never trust an owner sent by the client
+        return await super().create(data)

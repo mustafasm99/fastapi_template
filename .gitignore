@@ -1,5 +1,12 @@
+__pycache__/
 *.pyc
-backend/.env
+.env
+.venv/
+venv/
 backend/env/
-backend/app/logger/app.log
-
+backend/data/
+backend/logs/
+*.db
+*.sqlite*
+.pytest_cache/
+.ruff_cache/

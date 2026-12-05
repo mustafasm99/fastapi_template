@@ -1,24 +1,16 @@
-from sqlmodel import Session
-from app.db.engin import engin
-from fastapi import Depends
+from collections.abc import AsyncGenerator
 from typing import Annotated
 
+from fastapi import Depends
+from sqlalchemy.ext.asyncio import AsyncSession
 
-def get_session():
-     
-     with Session(engin) as session:
-          try:
-               yield session
-          except:
-               session.rollback()
-               raise
-          finally:
-               session.close()
-          
-db_connection = Annotated[Session, Depends(get_session)]
+from app.db.engin import database
 
-"""
-     Create in depend to inject the session into 
-     All the endpoints that need database connection.
 
-"""
+async def db_connection() -> AsyncGenerator[AsyncSession, None]:
+    """One session per request; inject it with `session: DBSession`."""
+    async with database.sessionmaker() as session:
+        yield session
+
+
+DBSession = Annotated[AsyncSession, Depends(db_connection)]
